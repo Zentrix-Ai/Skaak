@@ -1,0 +1,298 @@
+// ---------- package.json ----------
+{
+  "name": "chess-leaderboard-render",
+  "version": "1.0.0",
+  "description": "Chess leaderboard backend (Render-ready) - Node + Postgres",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5-lts.1",
+    "papaparse": "^5.4.1",
+    "xlsx": "^0.18.5",
+    "pg": "^8.11.0",
+    "cors": "^2.8.5",
+    "body-parser": "^1.20.2",
+    "dotenv": "^16.3.1"
+  }
+}
+
+// ---------- .env.example ----------
+# Copy to .env for local dev (DO NOT commit real credentials)
+# For Render you will paste DATABASE_URL into Render dashboard; you do NOT commit .env
+DATABASE_URL=postgres://username:password@host:port/dbname
+PORT=4000
+
+// ---------- server.js ----------
+/**
+ * Render-ready Express backend for Chess Leaderboard
+ * Uses PostgreSQL provided via env DATABASE_URL
+ */
+require('dotenv').config();
+const express = require('express');
+const multer = require('multer');
+const Papa = require('papaparse');
+const XLSX = require('xlsx');
+const { Pool } = require('pg');
+const fs = require('fs');
+const path = require('path');
+const cors = require('cors');
+const bodyParser = require('body-parser');
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json({ limit: '5mb' }));
+
+// Multer temp storage
+const upload = multer({ dest: 'uploads/' });
+
+// Postgres connection (Render provides DATABASE_URL)
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  console.error('ERROR: set DATABASE_URL environment variable (see README).');
+  process.exit(1);
+}
+
+// Configure ssl depending on environment (Render/Heroku require rejectUnauthorized:false)
+const pool = new Pool({
+  connectionString,
+  ssl: connectionString.includes('localhost') ? false : { rejectUnauthorized: false }
+});
+
+// Create tables if not exist
+(async () => {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS schools (
+        id SERIAL PRIMARY KEY,
+        name TEXT UNIQUE,
+        logo TEXT
+      );
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS matches (
+        id SERIAL PRIMARY KEY,
+        school_name TEXT,
+        result INTEGER,
+        tournament TEXT,
+        uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    console.log('Tables ready.');
+  } catch (err) {
+    console.error('DB init error', err);
+    process.exit(1);
+  }
+})();
+
+// Utilities
+function parseCSVText(text) {
+  return new Promise((resolve, reject) => {
+    Papa.parse(text, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (res) => resolve(res.data),
+      error: (err) => reject(err)
+    });
+  });
+}
+async function parseFileToRows(filePath, originalName) {
+  const ext = path.extname(originalName).toLowerCase();
+  if (ext === '.csv' || ext === '.txt') {
+    const text = fs.readFileSync(filePath, 'utf8');
+    const rows = await parseCSVText(text);
+    return rows;
+  } else {
+    // Excel parse
+    const wb = XLSX.readFile(filePath);
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+    return rows;
+  }
+}
+
+// Endpoint: upload schools mapping (JSON array)
+app.post('/api/upload-schools', async (req, res) => {
+  try {
+    const data = req.body;
+    if (!Array.isArray(data)) return res.status(400).json({ error: 'Expected JSON array of {name, logo}' });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const text = `INSERT INTO schools(name, logo) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET logo = EXCLUDED.logo;`;
+      for (const s of data) {
+        const name = (s.name || '').trim();
+        const logo = (s.logo || '').trim();
+        if (!name) continue;
+        await client.query(text, [name, logo]);
+      }
+      await client.query('COMMIT');
+      res.json({ ok: true, uploaded: data.length });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      console.error(err);
+      res.status(500).json({ error: 'DB error' });
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to process schools' });
+  }
+});
+
+// Endpoint: upload results (CSV or XLSX). file field = 'file'. optional body.tournament
+app.post('/api/upload-results', upload.single('file'), async (req, res) => {
+  const file = req.file;
+  const tournament = req.body.tournament || req.query.tournament || null;
+  if (!file) return res.status(400).json({ error: 'Missing file' });
+
+  try {
+    const rows = await parseFileToRows(file.path, file.originalname);
+    const parsed = [];
+    for (const r of rows) {
+      const keys = Object.keys(r);
+      if (keys.length === 0) continue;
+      // find likely keys
+      let schoolKey = keys.find(k => /school|name/i.test(k));
+      let resultKey = keys.find(k => /result|res|score|win|won/i.test(k));
+      if (!schoolKey) schoolKey = keys[0];
+      if (!resultKey) resultKey = keys[1] || keys.find(k => k !== schoolKey);
+      const schoolName = (r[schoolKey] || '').toString().trim();
+      let resultVal = r[resultKey];
+      if (typeof resultVal === 'string') resultVal = resultVal.trim();
+      const numeric = parseInt(resultVal, 10);
+      const result = (numeric === 1) ? 1 : 0;
+      if (schoolName) parsed.push({ schoolName, result });
+    }
+
+    if (parsed.length === 0) {
+      fs.unlink(file.path, ()=>{});
+      return res.status(400).json({ error: 'No rows parsed (check column headers)' });
+    }
+
+    // Insert matches in transaction
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const q = `INSERT INTO matches (school_name, result, tournament) VALUES ($1, $2, $3)`;
+      for (const p of parsed) {
+        await client.query(q, [p.schoolName, p.result, tournament]);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      console.error('Insert error', err);
+      return res.status(500).json({ error: 'DB insert failed' });
+    } finally {
+      client.release();
+    }
+
+    fs.unlink(file.path, ()=>{});
+
+    const leaderboard = await getLeaderboard();
+    res.json({ ok: true, inserted: parsed.length, leaderboard });
+  } catch (err) {
+    console.error(err);
+    if (file && file.path) fs.unlink(file.path, ()=>{});
+    res.status(500).json({ error: 'Failed to parse file', details: err.message });
+  }
+});
+
+// Helper: aggregated leaderboard
+async function getLeaderboard() {
+  const sql = `
+    SELECT MIN(m.school_name) AS name, COALESCE(SUM(m.result),0) AS points, s.logo
+    FROM matches m
+    LEFT JOIN schools s ON LOWER(s.name) = LOWER(m.school_name)
+    GROUP BY LOWER(m.school_name), s.logo
+    ORDER BY points DESC, name ASC
+  `;
+  const { rows } = await pool.query(sql);
+  return rows.map((r, idx) => ({
+    rank: idx + 1,
+    name: r.name,
+    points: parseInt(r.points, 10),
+    logo: r.logo || '🏫'
+  }));
+}
+
+// GET leaderboard
+app.get('/api/leaderboard', async (req, res) => {
+  try {
+    const lb = await getLeaderboard();
+    res.json({ ok: true, leaderboard: lb });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch leaderboard' });
+  }
+});
+
+// GET schools
+app.get('/api/schools', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT name, logo FROM schools ORDER BY name COLLATE "C"');
+    res.json({ ok: true, schools: rows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'DB error' });
+  }
+});
+
+// Health
+app.get('/health', (req, res) => res.json({ ok: true }));
+
+// Serve static (if you want to serve frontend from same repo using /public)
+app.use('/', express.static(path.join(__dirname, 'public')));
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`Server started on port ${PORT}`));
+
+// ---------- README.md ----------
+# Chess Leaderboard - Render deployment
+
+## Quick flow
+1. Create GitHub repo → push these files.
+2. Create Render account (https://render.com) and create:
+   - **New PostgreSQL** instance (Free tier).
+   - **New Web Service** connected to your GitHub repo.
+3. Set environment variable `DATABASE_URL` on Render to the Postgres connection string Render provides.
+4. Deploy. The server will run `npm start` and auto-create tables.
+5. Use endpoints:
+   - `POST /api/upload-schools` (JSON array)
+   - `POST /api/upload-results` (multipart form, file field `file`)
+   - `GET  /api/leaderboard`
+   - `GET  /api/schools`
+
+## Sample schools JSON
+[
+  {"name":"Waterkloof High","logo":"🏫"},
+  {"name":"Eaglecrest Acad.","logo":"🦅"},
+  {"name":"Riverview School","logo":"🌊"},
+  {"name":"Brookstone","logo":"🌳"},
+  {"name":"Northfield","logo":"🏔️"}
+]
+
+## Sample CSV (results.csv)
+School,Result
+Waterkloof High,1
+Eaglecrest Acad.,1
+Riverview School,0
+Waterkloof High,1
+Brookstone,0
+Northfield,1
+
+## curl examples
+Upload schools:
+curl -X POST https://<your-service>/api/upload-schools -H "Content-Type: application/json" -d @schools.json
+
+Upload results:
+curl -F "file=@results.csv" https://<your-service>/api/upload-results
+
+Get leaderboard:
+curl https://<your-service>/api/leaderboard
+
+// ---------- end of files ----------
